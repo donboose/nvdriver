@@ -1,10 +1,12 @@
 import importlib.util
+import io
 import os
 from pathlib import Path
+import shutil
 import unittest
 import tempfile
 import subprocess
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_gsp_sections.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
@@ -90,6 +92,34 @@ class ReviewRegressionTests(unittest.TestCase):
     with mod.private_workspace() as d:
      with ExitStack() as stack:mod.private_worktree(stack,d/'source','HEAD')
     self.assertFalse(d.exists())
+
+ def git_stub(self,directory,option,status,message=''):
+  # Puts a git first on PATH that ends with `status` when it is given `option`, and is the real one otherwise.
+  stub=Path(directory)/'bin';stub.mkdir();git=stub/'git'
+  git.write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = {option} ] && {{ echo "{message}" >&2; exit {status}; }}; done\nexec {shutil.which("git")} "$@"\n')
+  git.chmod(0o755)
+  return patch.dict(os.environ,{'PATH':f'{stub}:{os.environ["PATH"]}'})
+
+ def test_git_without_nul_output(self):
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t)/'repo';self.init_fixture(root)
+   with self.git_stub(t,'-z',129), patch.object(mod,'ROOT',root), patch.object(mod.tempfile,'tempdir',t):
+    with mod.private_workspace() as d:
+     with ExitStack() as stack:
+      owned=mod.private_worktree(stack,d/'source','HEAD');self.assertTrue(mod.registered_worktree(owned))
+    self.assertFalse(d.exists())
+    with self.assertRaisesRegex(RuntimeError,'line break'):
+     with mod.private_workspace() as d:
+      with ExitStack() as stack:mod.private_worktree(stack,d/'a\nb','HEAD')
+    self.assertFalse(d.exists())
+    self.assertEqual(mod.registered_paths(),[root.resolve()])
+
+ def test_git_error_is_shown(self):
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t)/'repo';self.init_fixture(root);err=io.StringIO()
+   with self.git_stub(t,'-z',128,'fatal: fixture'), patch.object(mod,'ROOT',root), redirect_stderr(err):
+    with self.assertRaises(subprocess.CalledProcessError):mod.registered_paths()
+   self.assertIn('fatal: fixture',err.getvalue())
 
  def test_replaced_registration_is_not_force_removed(self):
   with tempfile.TemporaryDirectory() as t:
