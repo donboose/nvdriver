@@ -2,8 +2,6 @@ import importlib.util
 import io
 import os
 from pathlib import Path
-import shlex
-import shutil
 import unittest
 import tempfile
 import subprocess
@@ -94,17 +92,18 @@ class ReviewRegressionTests(unittest.TestCase):
      with ExitStack() as stack:mod.private_worktree(stack,d/'source','HEAD')
     self.assertFalse(d.exists())
 
- def git_stub(self,directory,option,status,message=''):
-  # Puts a git first on PATH that ends with `status` when it is given `option`, and is the real one otherwise.
-  stub=Path(directory)/'bin';stub.mkdir();git=stub/'git'
-  git.write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = {option} ] && {{ echo "{message}" >&2; exit {status}; }}; done\nexec {shlex.quote(os.path.abspath(shutil.which("git")))} "$@"\n')
-  git.chmod(0o755)
-  return patch.dict(os.environ,{'PATH':f'{stub}:{os.environ["PATH"]}'})
+ def git_fails_with_nul(self,status,message=b''):
+  # Stands in for a git that ends with `status` when it is given -z; every other command runs for real.
+  real=subprocess.run
+  def run(command,*args,**kwargs):
+   if '-z' in command:return subprocess.CompletedProcess(command,status,b'',message)
+   return real(command,*args,**kwargs)
+  return patch.object(mod.subprocess,'run',run)
 
  def test_git_without_nul_output(self):
   with tempfile.TemporaryDirectory() as t:
    root=Path(t)/'repo';self.init_fixture(root)
-   with self.git_stub(t,'-z',129), patch.object(mod,'ROOT',root), patch.object(mod.tempfile,'tempdir',t):
+   with self.git_fails_with_nul(129), patch.object(mod,'ROOT',root), patch.object(mod.tempfile,'tempdir',t):
     with mod.private_workspace() as d:
      with ExitStack() as stack:
       owned=mod.private_worktree(stack,d/'source','HEAD');self.assertTrue(mod.registered_worktree(owned))
@@ -118,7 +117,7 @@ class ReviewRegressionTests(unittest.TestCase):
  def test_git_error_is_shown(self):
   with tempfile.TemporaryDirectory() as t:
    root=Path(t)/'repo';self.init_fixture(root);err=io.StringIO()
-   with self.git_stub(t,'-z',128,'fatal: fixture'), patch.object(mod,'ROOT',root), redirect_stderr(err):
+   with self.git_fails_with_nul(128,b'fatal: fixture'), patch.object(mod,'ROOT',root), redirect_stderr(err):
     with self.assertRaises(subprocess.CalledProcessError):mod.registered_paths()
    self.assertIn('fatal: fixture',err.getvalue())
 
