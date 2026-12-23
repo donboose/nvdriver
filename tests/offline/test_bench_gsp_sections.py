@@ -97,7 +97,7 @@ class ReviewRegressionTests(unittest.TestCase):
  def git_stub(self,directory,option,status,message=''):
   # Puts a git first on PATH that ends with `status` when it is given `option`, and is the real one otherwise.
   stub=Path(directory)/'bin';stub.mkdir();git=stub/'git'
-  git.write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = {option} ] && {{ echo "{message}" >&2; exit {status}; }}; done\nexec {shlex.quote(shutil.which("git"))} "$@"\n')
+  git.write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = {option} ] && {{ echo "{message}" >&2; exit {status}; }}; done\nexec {shlex.quote(os.path.abspath(shutil.which("git")))} "$@"\n')
   git.chmod(0o755)
   return patch.dict(os.environ,{'PATH':f'{stub}:{os.environ["PATH"]}'})
 
