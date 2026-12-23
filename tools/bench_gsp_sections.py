@@ -36,8 +36,11 @@ def stage_harness(root,data):
  return example
 
 def registered_paths():
- raw=subprocess.check_output(['git','worktree','list','--porcelain','-z'],cwd=ROOT)
- return [Path(os.fsdecode(field[len(b'worktree '):])).resolve() for field in raw.split(b'\0') if field.startswith(b'worktree ')]
+ command=['git','worktree','list','--porcelain'];end=b'\0'
+ run=subprocess.run([*command,'-z'],cwd=ROOT,capture_output=True)
+ if run.returncode==129:end=b'\n';run=subprocess.run(command,cwd=ROOT,capture_output=True)  # git before 2.36 has no -z
+ run.check_returncode()
+ return [Path(os.fsdecode(field[len(b'worktree '):])).resolve() for field in run.stdout.split(end) if field.startswith(b'worktree ')]
 
 def registered_worktree(path):
  return path.resolve() in registered_paths()
