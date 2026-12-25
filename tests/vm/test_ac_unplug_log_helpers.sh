@@ -4,6 +4,7 @@
 set -u
 SRC="$(cd "$(dirname "$0")/../.." && pwd)/tools/ac_unplug_log.sh"
 T=$(mktemp -d)
+ROOT=$T # set before the cleanup trap: an inherited ROOT must never reach it; T moves into the sandboxes
 UNITS=()
 E2E_PIDS=() # the end-to-end groups, each the leader of its own process group
 # TERM every process of each group, so that their loggers stop their own units, and wait for them to be gone
@@ -20,7 +21,7 @@ stop_groups() {
 MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
 # the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
 # can never hand them to the real systemctl: only real units started by this run are stopped
-cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "${ROOT:-$T}"; } # ROOT: T points into it while a sandbox is being set up
+cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$ROOT"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
@@ -376,7 +377,6 @@ for sg in INT:130 TERM:143; do
   [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after SIG${sg%%:*}"
 done
 }
-ROOT=$T
 sandbox "$ROOT/probe"
 [ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { echo "SKIP: stub binaries not executable here (noexec tmp?), end-to-end part not run"; exit 77; }
 T=$ROOT
