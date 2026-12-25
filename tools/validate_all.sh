@@ -112,7 +112,8 @@ skip_step() {
 #   needs="A B"  start after A and B ended, whatever their result: this step uses files they write, or they use its files
 #   gate=A       like needs, and skip this step if A failed or was skipped
 #   lock=NAME    never run together with another step that has the same lock
-#   cpus=N gib=N what it uses at its peak (default 1 CPU, 0 GiB); cpus=0 for one that mostly waits
+#   cpus=N       CPUs it keeps busy on average (default 1); 0 for one that mostly waits
+#   gib=N        its peak memory in GiB (default 0)
 #   secs=N       roughly how long it takes; only decides which step starts first
 # Each run leaves the start and end of its steps, in seconds, in $LOGS/times.txt: `sort -n` shows what to improve next.
 # A step may only refer to steps listed before it, so there are no cycles.
@@ -134,10 +135,10 @@ list_step() {
 }
 for kind in step skip77_step warn_step optional_step prepare; do eval "$kind() { list_step $kind \"\$@\"; }"; done
 
-# Stop every running step with the process group it was started in: SIGINT first, as Ctrl-C in a terminal does, because the
+# Stop these process groups (each step has its own, numbered like its first process): SIGINT first, as Ctrl-C in a terminal does, because the
 # Python tests remove their temporary files on it; SIGTERM after 5 s; SIGKILL after 40 s.
 stop_steps() {
-    local pid sig=INT n=0 left=("${!PID_STEP[@]}")
+    local pid sig=INT n=0 left=("$@")
     while [ "${#left[@]}" -gt 0 ]; do
         case $n in 0) sig=INT ;; 50) sig=TERM ;; 400) sig=KILL ;; 410) break ;; *) sig=0 ;; esac
         for pid in "${!left[@]}"; do
@@ -168,7 +169,7 @@ run_steps() {
     while :; do
         # asked to stop, or the script itself was killed
         if [ -e "$RUN_DIR/stop" ] || ! kill -0 "$$" 2>/dev/null; then
-            stop_steps
+            stop_steps "${!PID_STEP[@]}"
             rm -rf "$RUN_DIR"
             exit 1
         fi
@@ -198,6 +199,7 @@ run_steps() {
                 echo "$i $?" >&5
             ) >"$RUN_DIR/$i" </dev/null &
             PID_STEP[$!]=$i STEP_PID[i]=$!
+            echo "$!" >>"$RUN_DIR/groups"
             set +m
             state[i]=running began[i]=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
             cpus_free=$((cpus_free - CPUS[i])) gib_free=$((gib_free - GIB[i]))
@@ -219,11 +221,13 @@ run_steps() {
                 wait "$pid"
                 status=$?
                 [ "$status" -ne 0 ] || status=1
+                stop_steps "$pid" # what it started may still run, and its lock is released below
                 break
             done
             [ -n "$i" ] || continue
         fi
         unset "PID_STEP[${STEP_PID[i]}]"
+        echo "-${STEP_PID[i]}" >>"$RUN_DIR/groups"
         STATUS[i]=$status state[i]=ended value=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
         printf '%d.%d %d.%d %s\n' $((began[i] / 10)) $((began[i] % 10)) $((value / 10)) $((value % 10)) "${NAME[i]}" >&3
         cpus_free=$((cpus_free + CPUS[i])) gib_free=$((gib_free + GIB[i]))
@@ -247,6 +251,11 @@ supervise() {
     set +m
     trap 'stop=129; : >"$RUN_DIR/stop"' HUP; trap 'stop=130; : >"$RUN_DIR/stop"' INT; trap 'stop=143; : >"$RUN_DIR/stop"' TERM
     while kill -0 "$pid" 2>/dev/null; do read -r -t 0.2 <&6; done
+    # if the scheduler was killed, stop what it left running: started (N) and not ended (-N)
+    while read -r pid; do
+        case $pid in -*) unset "PID_STEP[${pid#-}]" ;; *) PID_STEP[$pid]=0 ;; esac
+    done 2>/dev/null <"$RUN_DIR/groups"
+    [ "${#PID_STEP[@]}" -eq 0 ] || stop_steps "${!PID_STEP[@]}"
     trap - INT TERM HUP
     exec 6>&-
     [ -z "$stop" ] || { rm -rf "$RUN_DIR"; exit "$stop"; }
@@ -327,7 +336,7 @@ for t in device_software entry_gate software_manager timeout_runtime pf_software
     esac
 done
 needs=host_rlibs optional_step test_native_compute sh tools/test_native_compute.sh
-needs=host_rlibs gib=2 secs=60 step test_kernel_unit sh tools/test_kernel_unit.sh
+needs=host_rlibs cpus=2 gib=2 secs=60 step test_kernel_unit sh tools/test_kernel_unit.sh
 secs=5 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py

@@ -42,7 +42,7 @@ class ParallelTests(unittest.TestCase):
 
     def command(self, *args, **patterns):
         self.events.unlink(missing_ok=True)
-        env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV", "NV_RS_VALIDATE_JOBS")}
+        env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV", "NV_RS_VALIDATE_JOBS", "NV_RS_STOCK_KMODS_DIR")}
         env.update(dict.fromkeys(("HANG", "DEAF", "KILL", "SLOW", "FAIL"), ""), EVENTS=str(self.events), REA_PYTHON="python3",
                    NV_RS_VALIDATE_GIB="64",
                    HOME=str(self.root), PATH=f"{self.root / 'bin'}:/usr/bin:/bin", **patterns)
@@ -117,14 +117,42 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL board_reference (ended with status 137", result.stdout)
 
+    def test_a_killed_wrapper_or_scheduler_leaves_no_process_behind(self):
+        # the hanging command's parent is the step's own shell, and the parent of that is the scheduler
+        for levels, status in ((1, 1), (2, 2)):
+            with self.subTest(levels=levels):
+                pids = self.root / "events.pids"
+                pids.unlink(missing_ok=True)
+                argv, env = self.command("--jobs", "8", HANG="test_board_reference")
+                run = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                deadline = time.monotonic() + 30
+                while not (pids.exists() and pids.read_text().split()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                hanging = target = int(pids.read_text())
+                for _ in range(levels):
+                    target = int(Path(f"/proc/{target}/stat").read_text().rsplit(")", 1)[1].split()[1])
+                self.assertNotEqual(target, run.pid)
+                try:
+                    os.kill(target, signal.SIGKILL)
+                    self.assertEqual(run.wait(timeout=60), status)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(hanging, 0)
+                finally:
+                    for pid in (run.pid, hanging):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    run.wait()
+
     def test_stopping_leaves_no_process_behind(self):
         for sig, status, deaf in ((signal.SIGINT, 130, ""), (signal.SIGTERM, 143, "fmt")):  # deaf: ignores SIGINT
             with self.subTest(sig=sig.name):
+                pids = self.root / "events.pids"
+                pids.unlink(missing_ok=True)
                 argv, env = self.command("--jobs", "8", HANG="fmt|clippy|test_board_reference", DEAF=deaf)
                 run = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-                pids = self.root / "events.pids"
-                pids.unlink(missing_ok=True)
                 deadline = time.monotonic() + 30
                 while not (pids.exists() and len(pids.read_text().split()) == 3) and time.monotonic() < deadline:
                     time.sleep(0.05)
