@@ -210,9 +210,9 @@ run_steps() {
             set -m
             (
                 exec 5>&4 3>&- 4>&-
-                # Registered before it does any work, so that `supervise` can stop it if the scheduler is killed. This
-                # fails, and the step does not start, once `supervise` has closed the list.
-                start_time "$BASHPID" && echo "$STARTED" >"$RUN_DIR/groups/$BASHPID" || exit 1
+                # Registered before it does any work, so that `supervise` can stop it if the scheduler is killed. If the
+                # list is still open after the write, `supervise` will read a complete record; if not, do not start.
+                start_time "$BASHPID" && echo "$STARTED" >"$RUN_DIR/groups/$BASHPID" && [ -d "$RUN_DIR/groups" ] || exit 1
                 eval "run_${KIND[i]} ${NAME[i]} ${CMD[i]}" 5>&-
                 echo "$i $?" >&5
             ) >"$RUN_DIR/$i" </dev/null &
@@ -273,9 +273,8 @@ supervise() {
     # If the scheduler was killed, stop what it left running. The rename closes the list: no step can start after it.
     mv "$RUN_DIR/groups" "$RUN_DIR/left" 2>/dev/null
     for file in "$RUN_DIR"/left/*; do
-        [ -f "$file" ] || continue
+        [ -s "$file" ] || continue # none left, or a step that was still registering: it will find the list closed
         pid=${file##*/}
-        [ -s "$file" ] || sleep 0.1 # it is just being written
         read -r PID_START[$pid] <"$file"
         [ "${PID_START[$pid]}" = ended ] || PID_STEP[$pid]=0
     done
