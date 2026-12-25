@@ -1882,8 +1882,9 @@ for _name in ("addSuccess", "addError", "addFailure", "addSkip", "addExpectedFai
     setattr(RecordedResult, _name, lambda self, *args, _name=_name: self.calls.append((_name, args)))
 
 
-def run_recorded(test):
+def run_recorded(test, failfast):
     recorded = RecordedResult()
+    recorded.failfast = failfast  # a failed subtest then ends its test, as on the run's own result
     test.run(recorded)
     return test, recorded.calls
 
@@ -1899,12 +1900,18 @@ class ConcurrentSuite(unittest.TestSuite):
         tests.sort(key=lambda test: rank.get(test._testMethodName, len(rank)))
         pool = ThreadPoolExecutor(min(8, 4 * (os.cpu_count() or 1)))
         try:
-            for future in as_completed([pool.submit(run_recorded, test) for test in tests]):
+            futures = [pool.submit(run_recorded, test, result.failfast) for test in tests]
+            for future in as_completed(futures):
+                if future.cancelled():
+                    continue
                 test, calls = future.result()
                 result.startTest(test)
                 for name, args in calls:
                     getattr(result, name)(*args)
                 result.stopTest(test)
+                if result.shouldStop:  # -f after a failure, or -c after Ctrl-C: start no queued test, report the running ones
+                    for queued in futures:
+                        queued.cancel()
         finally:
             pool.shutdown(cancel_futures=True)  # an interrupted run starts no further test
         return result
