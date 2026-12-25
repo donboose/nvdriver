@@ -5,11 +5,22 @@ set -u
 SRC="$(cd "$(dirname "$0")/../.." && pwd)/tools/ac_unplug_log.sh"
 T=$(mktemp -d)
 UNITS=()
+E2E_PIDS=() # the end-to-end groups, each the leader of its own process group
+# TERM every process of each group, so that their loggers stop their own units, and wait for them to be gone
+stop_groups() {
+  local p n=0
+  for p in ${E2E_PIDS[@]+"${E2E_PIDS[@]}"}; do kill -TERM -- "-$p" 2>/dev/null; done
+  for p in ${E2E_PIDS[@]+"${E2E_PIDS[@]}"}; do
+    while kill -0 -- "-$p" 2>/dev/null && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done # 30 s for all of them together
+    kill -KILL -- "-$p" 2>/dev/null
+  done
+  E2E_PIDS=()
+}
 # stop_units keeps unconfirmed names, so one retry (with the real SC, even if a test replaced it) can finish the job
 MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
 # the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
 # can never hand them to the real systemctl: only real units started by this run are stopped
-cleanup() { eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$T"; }
+cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$T"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
@@ -370,14 +381,17 @@ sandbox "$ROOT/probe"
 [ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { echo "SKIP: stub binaries not executable here (noexec tmp?), end-to-end part not run"; exit 77; }
 T=$ROOT
 GROUPS_E2E="health battery refusals samples helpers capture overlap ready ready_wait slow_query late_ready state_late final_latch signals"
-PIDS=()
+# set -m: a process group per group, so that an interrupted run can stop everything a group started
 for g in $GROUPS_E2E; do
-  ( sandbox "$ROOT/$g"; "g_$g" ) > "$ROOT/$g.out" 2>&1 & PIDS+=($!)
+  set -m
+  ( sandbox "$ROOT/$g"; "g_$g" ) > "$ROOT/$g.out" 2>&1 < /dev/null & E2E_PIDS+=($!)
+  set +m
 done
 bad=0; n=0
 for g in $GROUPS_E2E; do
-  wait "${PIDS[$n]}" || { echo "--- group $g failed" >&2; cat "$ROOT/$g.out" >&2; bad=1; }
+  wait "${E2E_PIDS[$n]}" || { echo "--- group $g failed" >&2; cat "$ROOT/$g.out" >&2; bad=1; }
   n=$((n + 1))
 done
+stop_groups # also what a failed group left running
 [ "$bad" -eq 0 ] || fail "end-to-end cases"
 echo "ac_unplug_log helpers: ok"
