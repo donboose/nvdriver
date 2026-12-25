@@ -119,7 +119,7 @@ skip_step() {
 # A step may only refer to steps listed before it, so there are no cycles.
 unset needs gate lock cpus gib secs # not from the caller's environment
 NAME=() KIND=() CMD=() DEPS=() GATE=() LOCK=() CPUS=() GIB=() SECS=()
-declare -A INDEX=() PID_STEP=()
+declare -A INDEX=() PID_STEP=() PID_START=()
 list_step() {
     local kind=$1 name=$2 dep i=${#NAME[@]}
     shift 2
@@ -135,23 +135,30 @@ list_step() {
 }
 for kind in step skip77_step warn_step optional_step prepare; do eval "$kind() { list_step $kind \"\$@\"; }"; done
 
-# When process $1 started, in clock ticks since boot: tells it from a later process with the same number.
+# Sets STARTED to the time process $1 started, in clock ticks since boot, or to nothing if there is no such process.
 start_time() {
-    local stat
-    read -r stat 2>/dev/null <"/proc/$1/stat" || return 1
-    set -- ${stat##*) }
-    echo "${20}"
+    STARTED=
+    read -r STARTED 2>/dev/null <"/proc/$1/stat" || return 1
+    set -- ${STARTED##*) }
+    STARTED=${20}
 }
 
-# Stop these process groups (each step has its own, numbered like its first process): SIGINT first, as Ctrl-C in a terminal does, because the
-# Python tests remove their temporary files on it; SIGTERM after 5 s; SIGKILL after 40 s.
+# Is process group $1 still the one whose first process started at PID_START[$1]? The number stays taken as long as the
+# group has a process, so a first process with another start time means that the group is gone and its number was reused.
+same_group() {
+    start_time "$1" || return 0 # only later processes of the group are left, or nothing
+    [ "$STARTED" = "${PID_START[$1]:-}" ]
+}
+
+# Stop these process groups (each step has its own, numbered like its first process): SIGINT first, as Ctrl-C in a
+# terminal does, because the Python tests remove their temporary files on it; SIGTERM after 5 s; SIGKILL after 40 s.
 stop_steps() {
     local pid sig=INT n=0 left=("$@")
     while [ "${#left[@]}" -gt 0 ]; do
         case $n in 0) sig=INT ;; 50) sig=TERM ;; 400) sig=KILL ;; 410) break ;; *) sig=0 ;; esac
         for pid in "${!left[@]}"; do
             # a group that is gone is never signalled again: its number may be reused
-            kill "-$sig" -- "-${left[pid]}" 2>/dev/null || unset "left[pid]"
+            { same_group "${left[pid]}" && kill "-$sig" -- "-${left[pid]}" 2>/dev/null; } || unset "left[pid]"
         done
         sleep 0.1
         n=$((n + 1))
@@ -205,11 +212,13 @@ run_steps() {
                 exec 5>&4 3>&- 4>&-
                 # Registered before it does any work, so that `supervise` can stop it if the scheduler is killed. This
                 # fails, and the step does not start, once `supervise` has closed the list.
-                start_time "$BASHPID" >"$RUN_DIR/groups/$BASHPID" || exit 1
+                start_time "$BASHPID" && echo "$STARTED" >"$RUN_DIR/groups/$BASHPID" || exit 1
                 eval "run_${KIND[i]} ${NAME[i]} ${CMD[i]}" 5>&-
                 echo "$i $?" >&5
             ) >"$RUN_DIR/$i" </dev/null &
             PID_STEP[$!]=$i STEP_PID[i]=$!
+            start_time "$!"
+            PID_START[$!]=$STARTED
             set +m
             state[i]=running began[i]=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
             cpus_free=$((cpus_free - CPUS[i])) gib_free=$((gib_free - GIB[i]))
@@ -253,7 +262,7 @@ run_steps() {
 # Runs run_steps in a child and only waits for it. While bash is busy starting processes it can lose a signal, trap or
 # not (seen with 5.3, about one in twenty), so the scheduler takes no signals: it looks for the file `stop` instead.
 supervise() {
-    local stop= pid file start
+    local stop= pid file
     RUN_DIR=$(mktemp -d "$LOGS/.run.XXXXXX") && mkfifo "$RUN_DIR/idle" && mkdir "$RUN_DIR/groups" && exec 6<>"$RUN_DIR/idle" || exit 2
     set -m
     run_steps 6>&- &
@@ -265,12 +274,10 @@ supervise() {
     mv "$RUN_DIR/groups" "$RUN_DIR/left" 2>/dev/null
     for file in "$RUN_DIR"/left/*; do
         [ -f "$file" ] || continue
-        start= pid=${file##*/}
-        read -r start <"$file"
-        [ "$start" != ended ] || continue
-        # another start time: the step is gone and its number was given to a process that is not ours
-        [ -z "$start" ] || [ ! -e "/proc/$pid" ] || [ "$(start_time "$pid")" = "$start" ] || continue
-        PID_STEP[$pid]=0
+        pid=${file##*/}
+        [ -s "$file" ] || sleep 0.1 # it is just being written
+        read -r PID_START[$pid] <"$file"
+        [ "${PID_START[$pid]}" = ended ] || PID_STEP[$pid]=0
     done
     [ "${#PID_STEP[@]}" -eq 0 ] || stop_steps "${!PID_STEP[@]}"
     trap - INT TERM HUP

@@ -154,6 +154,33 @@ class ParallelTests(unittest.TestCase):
                             pass
                     run.wait()
 
+    def test_a_reused_group_number_is_not_signalled(self):
+        script = SCRIPT.read_text()
+        functions = "".join(re.search(rf"^{name}\(\) {{\n.*?^}}\n", script, re.M | re.S).group()
+                            for name in ("start_time", "same_group", "stop_steps"))
+        # stopped: a group of ours, also when only a later process of it is left; alive: another start time was recorded
+        check = functions + """
+sleep() { /bin/sleep 0.01; } # the waits in stop_steps, ten times shorter
+set -m; declare -A PID_START
+trap 'for pid in $first $group; do kill -KILL -- -$pid; done 2>/dev/null' EXIT # also when the test is interrupted
+trap 'exit 1' INT TERM
+/bin/sleep 60 & first=$!
+start_time $first; PID_START[$first]=$RECORDED$STARTED
+if [ "$LATER" ]; then
+    (/bin/sleep 60 & echo $! >"$PIDFILE"; wait) & group=$!
+    until [ -s "$PIDFILE" ]; do /bin/sleep 0.05; done
+    start_time $group; PID_START[$group]=$STARTED; { kill -KILL $group; wait $group; } 2>/dev/null
+    stop_steps $group; kill -0 "$(cat "$PIDFILE")" 2>/dev/null && echo alive || echo stopped
+else
+    stop_steps $first; kill -0 $first 2>/dev/null && echo alive || echo stopped
+fi
+"""
+        for recorded, later, expected in (("", "", "stopped"), ("9", "", "alive"), ("", "1", "stopped")):
+            with self.subTest(recorded=recorded, later=later):
+                run = subprocess.run(["/bin/bash", "-c", check], capture_output=True, text=True, timeout=60,
+                                     env=dict(os.environ, RECORDED=recorded, LATER=later, PIDFILE=str(self.root / "pid")))
+                self.assertEqual(run.stdout.split(), [expected], run.stderr)
+
     def test_stopping_leaves_no_process_behind(self):
         for sig, status, deaf in ((signal.SIGINT, 130, ""), (signal.SIGTERM, 143, "fmt")):  # deaf: ignores SIGINT
             with self.subTest(sig=sig.name):
