@@ -23,10 +23,12 @@ stop_groups() {
 MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
 # a group that had to be killed cannot stop its units any more: take over what systemd still lists under this run's name
 # or under the name of an end-to-end logger's output directory (acul-DIR, see UNIT_PREFIX in ac_unplug_log.sh)
+UNIT_NAMES=("$RUN_PREFIX-*")
 group_units() {
-  local list u _ d names=("$RUN_PREFIX-*")
-  for d in "$ROOT"/*/out/*/; do [ ! -d "$d" ] || names+=("acul-$(basename "$d" | tr -c 'A-Za-z0-9\n' '-')-*"); done
-  list=$(SC list-units --all --plain --no-legend "${names[@]}" 2>/dev/null) || return 1
+  local list u _ d
+  UNIT_NAMES=("$RUN_PREFIX-*")
+  for d in "$ROOT"/*/out/*/ "$ROOT"/*/earlier/*/; do [ ! -d "$d" ] || UNIT_NAMES+=("acul-$(basename "$d" | tr -c 'A-Za-z0-9\n' '-')-*"); done
+  list=$(SC list-units --all --plain --no-legend "${UNIT_NAMES[@]}" 2>/dev/null) || return 1
   while read -r u _; do [ -z "$u" ] || UNITS+=("$u"); done <<<"$list"
 }
 # the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
@@ -41,7 +43,8 @@ cleanup() {
   UNITS=(${k[@]+"${k[@]}"})
   stop_units 2>/dev/null || { sleep 2; stop_units; } || unresolved=1
   if [ "$unresolved" = 1 ]; then
-    echo "FAIL: units of this run may be left: systemctl --user list-units --all '$RUN_PREFIX-*' (logs kept in $ROOT)" >&2
+    echo "FAIL: units of this run may be left (logs kept in $ROOT); not confirmed stopped: ${UNITS[*]:-unknown, listing them failed}" >&2
+    echo "to look for them: systemctl --user list-units --all$(printf " '%s'" "${UNIT_NAMES[@]}")" >&2
     exit 1
   fi
   rm -rf "$ROOT"
@@ -244,7 +247,8 @@ PY
 base_of() { basename "$(ls -d "$T"/out/*/ | tail -1)"; }
 units_left() { local o; o=$(systemctl --user list-units --all --plain --no-legend "acul-$(echo "$1" | tr -c 'A-Za-z0-9\n' '-')*") || { echo "?"; return; }; printf '%s\n' "$o" | grep -c .; } # "?" (never 0) when systemctl fails
 e2e() { # EXTRA_SH_FOR_LOAD ; runs the script with stubs, SIGNAL after N seconds if SIG is set
-  rm -rf "$T/out"/*; : > "$T/e2e.out"
+  mkdir -p "$T/earlier"; mv "$T/out"/* "$T/earlier"/ 2>/dev/null # kept: their names lead group_units to their units
+  : > "$T/e2e.out"
   python3 - "$SRC" "$T" "$STUB" "$1" "${SIG:-}" "${SIG_AFTER:-3}" <<'PY'
 import os, signal, subprocess, sys, time
 src, t, stub, load, sig, after = sys.argv[1:7]
