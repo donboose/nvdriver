@@ -20,7 +20,7 @@ stop_groups() {
 MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
 # the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
 # can never hand them to the real systemctl: only real units started by this run are stopped
-cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$T"; }
+cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "${ROOT:-$T}"; } # ROOT: T points into it while a sandbox is being set up
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
