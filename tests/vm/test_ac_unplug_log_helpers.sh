@@ -22,9 +22,11 @@ stop_groups() {
 # stop_units keeps unconfirmed names, so one retry (with the real SC, even if a test replaced it) can finish the job
 MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
 # a group that had to be killed cannot stop its units any more: take over what systemd still lists under this run's name
+# or under the name of an end-to-end logger's output directory (acul-DIR, see UNIT_PREFIX in ac_unplug_log.sh)
 group_units() {
-  local list u _
-  list=$(SC list-units --all --plain --no-legend "$RUN_PREFIX-*" 2>/dev/null) || return 1
+  local list u _ d names=("$RUN_PREFIX-*")
+  for d in "$ROOT"/*/out/*/; do [ ! -d "$d" ] || names+=("acul-$(basename "$d" | tr -c 'A-Za-z0-9\n' '-')-*"); done
+  list=$(SC list-units --all --plain --no-legend "${names[@]}" 2>/dev/null) || return 1
   while read -r u _; do [ -z "$u" ] || UNITS+=("$u"); done <<<"$list"
 }
 # the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
