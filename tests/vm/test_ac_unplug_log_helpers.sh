@@ -6,6 +6,7 @@ SRC="$(cd "$(dirname "$0")/../.." && pwd)/tools/ac_unplug_log.sh"
 T=$(mktemp -d)
 ROOT=$T # set before the cleanup trap: an inherited ROOT must never reach it; T moves into the sandboxes
 UNITS=()
+RUN_PREFIX="actest-$$-$(date +%s)" # starts the name of every real unit of the unit cases, whichever group starts it
 E2E_PIDS=() # the end-to-end groups, each the leader of its own process group
 # TERM every process of each group, so that their loggers stop their own units, and wait for them to be gone
 stop_groups() {
@@ -19,9 +20,11 @@ stop_groups() {
 }
 # stop_units keeps unconfirmed names, so one retry (with the real SC, even if a test replaced it) can finish the job
 MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
+# a group that had to be killed cannot stop its units any more: take over what systemd still lists under this run's name
+group_units() { local u _; while read -r u _; do UNITS+=("$u"); done < <(SC list-units --all --plain --no-legend "$RUN_PREFIX-*" 2>/dev/null); }
 # the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
 # can never hand them to the real systemctl: only real units started by this run are stopped
-cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$ROOT"; }
+cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; group_units; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$ROOT"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
@@ -118,7 +121,7 @@ GPU_IDX=2
 # The unit cases are groups too (run with the end-to-end ones below): each has its own directory and unit names, and
 # stops its own units however it ends, because the EXIT trap above does not reach into a group's subshell.
 units_env() { # NAME
-  T=$ROOT/$1; OUT=$T; mkdir -p "$T"; UNITS=(); UNIT_PREFIX="actest-$$-$(date +%s)-$1"; LOAD_UNIT=""
+  T=$ROOT/$1; OUT=$T; mkdir -p "$T"; UNITS=(); UNIT_PREFIX="$RUN_PREFIX-$1"; LOAD_UNIT=""
   trap 'trap "" INT TERM; eval "$(sed -n "/^SC() /p" "$SRC")"; stop_units 2>/dev/null || { sleep 2; stop_units; }' EXIT
   trap 'exit 143' TERM
 }
