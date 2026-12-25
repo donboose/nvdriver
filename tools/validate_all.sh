@@ -135,6 +135,14 @@ list_step() {
 }
 for kind in step skip77_step warn_step optional_step prepare; do eval "$kind() { list_step $kind \"\$@\"; }"; done
 
+# When process $1 started, in clock ticks since boot: tells it from a later process with the same number.
+start_time() {
+    local stat
+    read -r stat 2>/dev/null <"/proc/$1/stat" || return 1
+    set -- ${stat##*) }
+    echo "${20}"
+}
+
 # Stop these process groups (each step has its own, numbered like its first process): SIGINT first, as Ctrl-C in a terminal does, because the
 # Python tests remove their temporary files on it; SIGTERM after 5 s; SIGKILL after 40 s.
 stop_steps() {
@@ -195,11 +203,13 @@ run_steps() {
             set -m
             (
                 exec 5>&4 3>&- 4>&-
+                # Registered before it does any work, so that `supervise` can stop it if the scheduler is killed. This
+                # fails, and the step does not start, once `supervise` has closed the list.
+                start_time "$BASHPID" >"$RUN_DIR/groups/$BASHPID" || exit 1
                 eval "run_${KIND[i]} ${NAME[i]} ${CMD[i]}" 5>&-
                 echo "$i $?" >&5
             ) >"$RUN_DIR/$i" </dev/null &
             PID_STEP[$!]=$i STEP_PID[i]=$!
-            echo "$!" >>"$RUN_DIR/groups"
             set +m
             state[i]=running began[i]=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
             cpus_free=$((cpus_free - CPUS[i])) gib_free=$((gib_free - GIB[i]))
@@ -227,7 +237,7 @@ run_steps() {
             [ -n "$i" ] || continue
         fi
         unset "PID_STEP[${STEP_PID[i]}]"
-        echo "-${STEP_PID[i]}" >>"$RUN_DIR/groups"
+        echo ended >"$RUN_DIR/groups/${STEP_PID[i]}"
         STATUS[i]=$status state[i]=ended value=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
         printf '%d.%d %d.%d %s\n' $((began[i] / 10)) $((began[i] % 10)) $((value / 10)) $((value % 10)) "${NAME[i]}" >&3
         cpus_free=$((cpus_free + CPUS[i])) gib_free=$((gib_free + GIB[i]))
@@ -243,18 +253,25 @@ run_steps() {
 # Runs run_steps in a child and only waits for it. While bash is busy starting processes it can lose a signal, trap or
 # not (seen with 5.3, about one in twenty), so the scheduler takes no signals: it looks for the file `stop` instead.
 supervise() {
-    local stop= pid
-    RUN_DIR=$(mktemp -d "$LOGS/.run.XXXXXX") && mkfifo "$RUN_DIR/idle" && exec 6<>"$RUN_DIR/idle" || exit 2
+    local stop= pid file start
+    RUN_DIR=$(mktemp -d "$LOGS/.run.XXXXXX") && mkfifo "$RUN_DIR/idle" && mkdir "$RUN_DIR/groups" && exec 6<>"$RUN_DIR/idle" || exit 2
     set -m
     run_steps 6>&- &
     pid=$!
     set +m
     trap 'stop=129; : >"$RUN_DIR/stop"' HUP; trap 'stop=130; : >"$RUN_DIR/stop"' INT; trap 'stop=143; : >"$RUN_DIR/stop"' TERM
     while kill -0 "$pid" 2>/dev/null; do read -r -t 0.2 <&6; done
-    # if the scheduler was killed, stop what it left running: started (N) and not ended (-N)
-    while read -r pid; do
-        case $pid in -*) unset "PID_STEP[${pid#-}]" ;; *) PID_STEP[$pid]=0 ;; esac
-    done 2>/dev/null <"$RUN_DIR/groups"
+    # If the scheduler was killed, stop what it left running. The rename closes the list: no step can start after it.
+    mv "$RUN_DIR/groups" "$RUN_DIR/left" 2>/dev/null
+    for file in "$RUN_DIR"/left/*; do
+        [ -f "$file" ] || continue
+        start= pid=${file##*/}
+        read -r start <"$file"
+        [ "$start" != ended ] || continue
+        # another start time: the step is gone and its number was given to a process that is not ours
+        [ -z "$start" ] || [ ! -e "/proc/$pid" ] || [ "$(start_time "$pid")" = "$start" ] || continue
+        PID_STEP[$pid]=0
+    done
     [ "${#PID_STEP[@]}" -eq 0 ] || stop_steps "${!PID_STEP[@]}"
     trap - INT TERM HUP
     exec 6>&-
