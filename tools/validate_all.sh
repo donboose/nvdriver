@@ -167,8 +167,8 @@ run_steps() {
     exec 3>"$LOGS/times.txt" || exit 2
     mkfifo "$RUN_DIR/pipe" && exec 4<>"$RUN_DIR/pipe" || exit 2
     while :; do
-        # asked to stop, or the script itself was killed
-        if [ -e "$RUN_DIR/stop" ] || ! kill -0 "$$" 2>/dev/null; then
+        # asked to stop, the script itself was killed, or its directory was deleted, where a request could not arrive
+        if [ -e "$RUN_DIR/stop" ] || [ ! -p "$RUN_DIR/pipe" ] || ! kill -0 "$$" 2>/dev/null; then
             stop_steps "${!PID_STEP[@]}"
             rm -rf "$RUN_DIR"
             exit 1

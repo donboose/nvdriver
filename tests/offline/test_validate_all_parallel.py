@@ -66,6 +66,17 @@ class ParallelTests(unittest.TestCase):
         return matches[0]
 
     @staticmethod
+    def wait_for_pids(run, pids, count):
+        deadline = time.monotonic() + 30
+        try:
+            while not (pids.exists() and len(pids.read_text().split()) == count) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        except KeyboardInterrupt:  # end the script before its directory is deleted
+            run.terminate()
+            run.wait(timeout=60)
+            raise
+
+    @staticmethod
     def steps(output):
         return re.findall(r"^(?:PASS|FAIL|SKIP|WARN) (\w+)", output, re.M)
 
@@ -125,9 +136,7 @@ class ParallelTests(unittest.TestCase):
                 pids.unlink(missing_ok=True)
                 argv, env = self.command("--jobs", "8", HANG="test_board_reference")
                 run = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                deadline = time.monotonic() + 30
-                while not (pids.exists() and pids.read_text().split()) and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                self.wait_for_pids(run, pids, 1)
                 hanging = target = int(pids.read_text())
                 for _ in range(levels):
                     target = int(Path(f"/proc/{target}/stat").read_text().rsplit(")", 1)[1].split()[1])
@@ -153,9 +162,7 @@ class ParallelTests(unittest.TestCase):
                 argv, env = self.command("--jobs", "8", HANG="fmt|clippy|test_board_reference", DEAF=deaf)
                 run = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-                deadline = time.monotonic() + 30
-                while not (pids.exists() and len(pids.read_text().split()) == 3) and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                self.wait_for_pids(run, pids, 3)
                 run.send_signal(sig)
                 self.assertEqual(run.wait(timeout=60), status)
                 started = pids.read_text().split()
