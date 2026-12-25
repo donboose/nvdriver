@@ -176,7 +176,7 @@ export NO_REBOOT   # the watchdog (__watchdog) restarts nothing with NO_REBOOT=1
 FWPROF_DIR=$FW_ROOT/nvidia/$TRIAL_REL
 FWPROF_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
-B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120
+B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120 B_MODPROBE=60
 VULKAN=${VULKAN:-0}
 VULKAN_MODULES="nvidia_rs_modeset nvidia_rs_drm"
 VULKAN_LIBS="libGLX_nvidia libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls libEGL_nvidia libnvidia-eglcore"
@@ -468,6 +468,12 @@ gate_key() {
     printf 'v2:%s:%s %s\n' "$rev" "$state" "$krel"
 }
 
+# the helper modules the Vulkan modules in DIR import from, which insmod does not pull in
+vulkan_deps() { # vulkan_deps DIR
+    local m
+    for m in $VULKAN_MODULES; do modinfo -F depends "$1/$m.ko"; done | tr ',' '\n' | grep -v '^nvidia' | grep . | sort -u
+}
+
 worst_case_minutes() {
     if [ "$TRIAL_FORM" != 580 ]; then
         local perf_prof=0
@@ -479,7 +485,7 @@ worst_case_minutes() {
     local perf=0
     [ "${SKIP_PERF:-0}" = 1 ] || perf=$(( PERF_RUNS * (B_PERF + 70) ))
     local vk=0
-    [ "$VULKAN" != 1 ] || vk=$(( 2 * (B_INSMOD + 70) + B_VULKAN + 70 ))
+    [ "$VULKAN" != 1 ] || vk=$(( $(vulkan_deps "$PREP" | wc -l) * (B_MODPROBE + 70) + 2 * (B_INSMOD + 70) + B_VULKAN + 70 ))
     echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY \
               + 7 * 70 + perf + vk + 240 + 59) / 60 ))
 }
@@ -1316,16 +1322,17 @@ EOF
             [ "$STEP_RC" -eq 0 ] || { passed=0; failed=" (perf run $i rc $STEP_RC; later runs skipped"; break; }
         done
     fi
-    if [ "$VULKAN" = 1 ] && [ "$passed" = 1 ]; then vulkan_stage "$stage"; fi
+    if [ "$VULKAN" = 1 ] && [ "$passed" = 1 ] && [ -z "$REQUIRED_FAILED" ]; then vulkan_stage "$stage"; fi
     finish "all steps ran${failed:+$failed)}" "$passed"
 }
 
 # VULKAN=1: the modeset and DRM modules on the loaded core, then the offscreen test. Never returns on a failure.
 vulkan_stage() { # vulkan_stage STAGEDIR
     local dep
-    # the helper modules they import from, which insmod does not pull in
-    for dep in $(for m in $VULKAN_MODULES; do modinfo -F depends "$1/$m.ko" | tr ',' ' '; done); do
-        case "$dep" in nvidia*|'') ;; *) modprobe "$dep" || finish "modprobe $dep failed" ;; esac
+    for dep in $(vulkan_deps "$1"); do
+        step "modprobe_$dep" "$B_MODPROBE" modprobe "$dep"
+        gate "modprobe $dep"
+        [ "$STEP_RC" -eq 0 ] || finish "modprobe $dep failed (rc $STEP_RC)"
     done
     step insmod_modeset "$B_INSMOD" insmod "$1/nvidia_rs_modeset.ko"
     gate "insmod nvidia_rs_modeset"
@@ -1338,7 +1345,8 @@ vulkan_stage() { # vulkan_stage STAGEDIR
         "__EGL_VENDOR_LIBRARY_FILENAMES=$PREP/vklib/egl_vendor.json" VK_LOADER_DEBUG=error,warn \
         "NV_CAPTURE_OUT=$RUN/capture-vulkan.jsonl" "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$PREP/vulkan-smoke" --no-kms
     gate "the Vulkan test"
-    [ "$STEP_RC" -eq 0 ] && grep -q '^VK_SMOKE_PASS' "$RUN/vulkan.out" || finish "the Vulkan test failed (rc $STEP_RC)"
+    # vulkan_smoke also passes when it skips the draw (no graphics queue), so the draw result is required too
+    [ "$STEP_RC" -eq 0 ] && grep -q '^VK_GRAPHICS_OK' "$RUN/vulkan.out" && grep -q '^VK_SMOKE_PASS' "$RUN/vulkan.out" || finish "the Vulkan test failed (rc $STEP_RC)"
 }
 
 report() {
